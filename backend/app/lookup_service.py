@@ -207,12 +207,29 @@ def _extract_links(
     }
 
 
-def lookup_record(query: str, query_type: str) -> dict[str, Any]:
+def _extract_first_author(*sources: dict[str, Any] | None) -> str:
+    for source in sources:
+        authors = (source or {}).get("authors", [])
+        if not isinstance(authors, list) or not authors:
+            continue
+        first = authors[0]
+        if isinstance(first, dict):
+            name = (first.get("name", "") or "").strip()
+            if name:
+                return name
+        elif isinstance(first, str):
+            name = first.strip()
+            if name:
+                return name
+    return ""
+
+
+def lookup_record(query: str, query_type: str, env_only: bool = False) -> dict[str, Any]:
     doi, title = _parse_query(query, query_type)
 
     scopus_key = os.environ.get("SCOPUS_API_KEY", "").strip() or None
     openalex_key = os.environ.get("OPENALEX_API_KEY", "").strip() or None
-    if not scopus_key or not openalex_key:
+    if not env_only and (not scopus_key or not openalex_key):
         resolved_scopus_key, resolved_openalex_key = pure_metadata.resolve_api_keys()
         if not scopus_key:
             scopus_key = (resolved_scopus_key or "").strip() or None
@@ -252,6 +269,7 @@ def lookup_record(query: str, query_type: str) -> dict[str, Any]:
         "title": pure_metadata._pick(sources, "title") or "Not available",  # pylint: disable=protected-access
         "journal": pure_metadata._pick(sources, "journal") or "Not available",  # pylint: disable=protected-access
         "year": str(pure_metadata._pick(sources, "pub_year") or "Not available"),  # pylint: disable=protected-access
+        "first_author": _extract_first_author(oa_result, scopus_result, wos_result) or "Not available",
     }
 
     structured_output = pure_metadata.generate_report(doi=doi, title=title, oa_result=oa_result, scopus_result=scopus_result)

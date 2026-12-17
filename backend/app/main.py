@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from pathlib import Path
 
@@ -12,22 +13,44 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .cache import SqliteResponseCache
+from .import_builder import (
+    ImportBuilderJobRegistry,
+    ImportBuilderJobState,
+    _build_bibtex,
+    _build_ris,
+    _build_selected_export_rows,
+    run_import_builder_job,
+)
 from .jobs import JobRegistry, JobState
 from .lookup_service import lookup_record
-from .schemas import JobStatusResponse, RunValidationRequest, RunValidationResponse, UploadResponse
+from .schemas import (
+    ImportBuilderJobStatusResponse,
+    ImportBuilderSelectionRequest,
+    ImportBuilderSelectionResponse,
+    ImportBuilderUploadResponse,
+    JobStatusResponse,
+    RunValidationRequest,
+    RunValidationResponse,
+    UploadResponse,
+)
 from .validation_runner import run_validation_job, spawn_validation_thread
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = BASE_DIR / "data"
 UPLOAD_DIR = DATA_DIR / "uploads"
 JOBS_DIR = DATA_DIR / "jobs"
+IMPORT_BUILDER_UPLOAD_DIR = DATA_DIR / "import_builder_uploads"
+IMPORT_BUILDER_JOBS_DIR = DATA_DIR / "import_builder_jobs"
 CACHE_DB_PATH = DATA_DIR / "cache.sqlite3"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 TEMPLATES_DIR = APP_DIR / "templates"
+IMPORT_BUILDER_CONFIG_PATH = APP_DIR / "import_builder_config.json"
 
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
+IMPORT_BUILDER_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+IMPORT_BUILDER_JOBS_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="PURE Record Validation API", version="1.0.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -41,6 +64,7 @@ app.add_middleware(
 
 cache = SqliteResponseCache(CACHE_DB_PATH)
 registry = JobRegistry()
+import_builder_registry = ImportBuilderJobRegistry()
 
 
 class LookupRequest(BaseModel):
@@ -210,5 +234,141 @@ def download_excel(job_id: str) -> FileResponse:
     return FileResponse(
         path=job.excel_path,
         filename=f"pure_review_{job_id}.xlsx",
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+@app.post("/api/import-builder/upload", response_model=ImportBuilderUploadResponse)
+async def upload_gap_file(file: UploadFile = File(...)) -> ImportBuilderUploadResponse:
+    extension = Path(file.filename or "").suffix.lower()
+    if extension not in {".csv", ".xlsx"}:
+        raise HTTPException(status_code=400, detail="Only CSV and XLSX files are supported")
+
+    job_id = str(uuid.uuid4())
+    upload_path = IMPORT_BUILDER_UPLOAD_DIR / f"{job_id}{extension}"
+    upload_path.write_bytes(await file.read())
+
+    import_builder_registry.create(
+        ImportBuilderJobState(
+            job_id=job_id,
+            upload_path=upload_path,
+        )
+    )
+
+    def _run_wrapped() -> None:
+        try:
+            run_import_builder_job(
+                job_id=job_id,
+                upload_path=upload_path,
+                registry=import_builder_registry,
+                jobs_dir=IMPORT_BUILDER_JOBS_DIR,
+                config_path=IMPORT_BUILDER_CONFIG_PATH,
+            )
+        except Exception as exc:
+            import_builder_registry.update(
+                job_id,
+                status="failed",
+                progress=1.0,
+                message="Import builder failed",
+                error=str(exc),
+            )
+
+    thread = threading.Thread(target=_run_wrapped, daemon=True)
+    thread.start()
+    return ImportBuilderUploadResponse(job_id=job_id, status="queued")
+
+
+@app.get("/api/import-builder/{job_id}", response_model=ImportBuilderJobStatusResponse)
+def get_import_builder_status(job_id: str) -> ImportBuilderJobStatusResponse:
+    job = import_builder_registry.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    return ImportBuilderJobStatusResponse(
+        job_id=job.job_id,
+        status=job.status,
+        progress=job.progress,
+        processed_records=job.processed_records,
+        total_records=job.total_records,
+        message=job.message,
+        error=job.error,
+        enriched_count=job.enriched_count,
+        low_confidence_count=job.low_confidence_count,
+        not_found_count=job.not_found_count,
+    )
+
+
+@app.get("/api/import-builder/{job_id}/results")
+def get_import_builder_results(job_id: str) -> dict:
+    job = import_builder_registry.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job.status != "completed" or not job.result_path or not job.result_path.exists():
+        raise HTTPException(status_code=400, detail="Job is not completed")
+
+    payload = json.loads(job.result_path.read_text(encoding="utf-8"))
+    rows = payload.get("rows", [])
+    selected_row_numbers = set(job.selected_row_numbers or [])
+    for row in rows:
+        row["export_eligible"] = row.get("status") == "enriched"
+        row["selected_for_export"] = row.get("row_number") in selected_row_numbers
+
+    payload["rows"] = rows
+    payload["selected_row_numbers"] = job.selected_row_numbers or []
+    return payload
+
+
+@app.post("/api/import-builder/{job_id}/selection", response_model=ImportBuilderSelectionResponse)
+def set_import_builder_selection(job_id: str, payload: ImportBuilderSelectionRequest) -> ImportBuilderSelectionResponse:
+    job = import_builder_registry.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job.status != "completed" or not job.result_path or not job.result_path.exists():
+        raise HTTPException(status_code=400, detail="Job is not completed")
+
+    result_payload = json.loads(job.result_path.read_text(encoding="utf-8"))
+    rows = result_payload.get("rows", [])
+    eligible_row_numbers = {
+        row.get("row_number")
+        for row in rows
+        if row.get("status") == "enriched" and isinstance(row.get("row_number"), int)
+    }
+
+    selected = sorted({row_number for row_number in payload.row_numbers if row_number in eligible_row_numbers})
+    import_builder_registry.update(job_id, selected_row_numbers=selected)
+    return ImportBuilderSelectionResponse(job_id=job_id, selected_count=len(selected))
+
+
+@app.get("/api/import-builder/{job_id}/download")
+def download_import_builder_output(job_id: str, format: str = Query(..., pattern="^(ris|bibtex|review)$")) -> FileResponse:
+    job = import_builder_registry.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job.status != "completed":
+        raise HTTPException(status_code=400, detail="Job is not completed")
+
+    if format == "ris":
+        if not job.result_path or not job.result_path.exists():
+            raise HTTPException(status_code=404, detail="RIS file not available")
+        rows = json.loads(job.result_path.read_text(encoding="utf-8")).get("rows", [])
+        export_rows = _build_selected_export_rows(rows, job.selected_row_numbers or [])
+        ris_path = IMPORT_BUILDER_JOBS_DIR / job_id / "pure_import_selected.ris"
+        ris_path.write_text(_build_ris(export_rows), encoding="utf-8")
+        return FileResponse(path=ris_path, filename=f"{job_id}.ris", media_type="application/x-research-info-systems")
+
+    if format == "bibtex":
+        if not job.result_path or not job.result_path.exists():
+            raise HTTPException(status_code=404, detail="BibTeX file not available")
+        rows = json.loads(job.result_path.read_text(encoding="utf-8")).get("rows", [])
+        export_rows = _build_selected_export_rows(rows, job.selected_row_numbers or [])
+        bib_path = IMPORT_BUILDER_JOBS_DIR / job_id / "pure_import_selected.bib"
+        bib_path.write_text(_build_bibtex(export_rows), encoding="utf-8")
+        return FileResponse(path=bib_path, filename=f"{job_id}.bib", media_type="application/x-bibtex")
+
+    if not job.review_path or not job.review_path.exists():
+        raise HTTPException(status_code=404, detail="Review file not available")
+    return FileResponse(
+        path=job.review_path,
+        filename=f"{job_id}_review.xlsx",
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )

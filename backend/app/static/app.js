@@ -12,8 +12,21 @@ const metaModalBody = document.getElementById("metaModalBody");
 const lnkScopus = document.getElementById("lnkScopus");
 const lnkWos = document.getElementById("lnkWos");
 const lnkOpenAlex = document.getElementById("lnkOpenAlex");
+const importBuilderFile = document.getElementById("importBuilderFile");
+const importBuilderStartBtn = document.getElementById("importBuilderStartBtn");
+const importBuilderStatus = document.getElementById("importBuilderStatus");
+const importBuilderPreviewWrap = document.getElementById("importBuilderPreviewWrap");
+const importBuilderPreviewBody = document.getElementById("importBuilderPreviewBody");
+const downloadRisBtn = document.getElementById("downloadRisBtn");
+const downloadBibtexBtn = document.getElementById("downloadBibtexBtn");
+const downloadReviewBtn = document.getElementById("downloadReviewBtn");
+let importBuilderPollHandle = null;
+let currentImportBuilderJobId = null;
 
 lookupBtn.addEventListener("click", fetchLookup);
+importBuilderStartBtn.addEventListener("click", startImportBuilder);
+downloadRisBtn.addEventListener("click", (event) => handleImportDownload(event, "ris"));
+downloadBibtexBtn.addEventListener("click", (event) => handleImportDownload(event, "bibtex"));
 metaFullscreenBtn.addEventListener("click", openMetadataModal);
 metaModalClose.addEventListener("click", closeMetadataModal);
 metaModal.addEventListener("click", (event) => {
@@ -32,6 +45,8 @@ queryInput.addEventListener("keydown", (event) => {
     fetchLookup();
   }
 });
+
+disableImportDownloads();
 
 function selectedQueryType() {
   if (document.getElementById("qtDoi").checked) return "doi";
@@ -220,6 +235,205 @@ function renderLinks(links) {
   setLink(lnkScopus, links.scopus);
   setLink(lnkWos, links.web_of_science);
   setLink(lnkOpenAlex, links.openalex);
+}
+
+async function startImportBuilder() {
+  hideError();
+
+  const file = importBuilderFile.files && importBuilderFile.files[0];
+  if (!file) {
+    showError("Select a CSV or XLSX file for Gap-to-Import Builder.");
+    return;
+  }
+
+  disableImportDownloads();
+  importBuilderPreviewWrap.hidden = true;
+  importBuilderPreviewBody.innerHTML = "";
+  currentImportBuilderJobId = null;
+  importBuilderStartBtn.disabled = true;
+  importBuilderStatus.textContent = "Uploading file and starting background job...";
+
+  const formData = new FormData();
+  formData.append("file", file);
+
+  try {
+    const response = await fetch(`${API}/api/import-builder/upload`, {
+      method: "POST",
+      body: formData,
+    });
+
+    if (!response.ok) {
+      importBuilderStartBtn.disabled = false;
+      importBuilderStatus.textContent = "Import-builder upload failed.";
+      showError(`Import-builder upload failed: ${await response.text()}`);
+      return;
+    }
+
+    const payload = await response.json();
+    monitorImportBuilderJob(payload.job_id);
+  } catch (error) {
+    importBuilderStartBtn.disabled = false;
+    importBuilderStatus.textContent = "Import-builder upload failed.";
+    showError(`Import-builder upload failed: ${error.message || error}`);
+  }
+}
+
+function monitorImportBuilderJob(jobId) {
+  if (importBuilderPollHandle) {
+    clearInterval(importBuilderPollHandle);
+    importBuilderPollHandle = null;
+  }
+
+  const update = async () => {
+    try {
+      const response = await fetch(`${API}/api/import-builder/${jobId}`);
+      if (!response.ok) {
+        clearInterval(importBuilderPollHandle);
+        importBuilderPollHandle = null;
+        importBuilderStartBtn.disabled = false;
+        importBuilderStatus.textContent = "Failed to fetch import-builder status.";
+        showError(`Import-builder status failed: ${await response.text()}`);
+        return;
+      }
+
+      const data = await response.json();
+      const pct = Math.round((Number(data.progress || 0)) * 100);
+      importBuilderStatus.textContent =
+        `Status: ${data.status} | ${pct}% | ${data.processed_records}/${data.total_records} rows | enriched=${data.enriched_count}, low_confidence=${data.low_confidence_count}, not_found=${data.not_found_count}`;
+
+      if (data.status === "failed") {
+        clearInterval(importBuilderPollHandle);
+        importBuilderPollHandle = null;
+        importBuilderStartBtn.disabled = false;
+        showError(data.error || "Import-builder job failed.");
+        return;
+      }
+
+      if (data.status === "completed") {
+        clearInterval(importBuilderPollHandle);
+        importBuilderPollHandle = null;
+        importBuilderStartBtn.disabled = false;
+        currentImportBuilderJobId = jobId;
+        await loadImportBuilderResults(jobId);
+        enableImportDownloads(jobId);
+      }
+    } catch (error) {
+      clearInterval(importBuilderPollHandle);
+      importBuilderPollHandle = null;
+      importBuilderStartBtn.disabled = false;
+      importBuilderStatus.textContent = "Failed to fetch import-builder status.";
+      showError(`Import-builder status failed: ${error.message || error}`);
+    }
+  };
+
+  update();
+  importBuilderPollHandle = setInterval(update, 2500);
+}
+
+function disableImportDownloads() {
+  [downloadRisBtn, downloadBibtexBtn, downloadReviewBtn].forEach((link) => {
+    link.href = "#";
+    link.style.opacity = "0.45";
+    link.style.pointerEvents = "none";
+    link.setAttribute("aria-disabled", "true");
+  });
+}
+
+function enableImportDownloads(jobId) {
+  setImportDownloadLink(downloadRisBtn, `${API}/api/import-builder/${jobId}/download?format=ris`);
+  setImportDownloadLink(downloadBibtexBtn, `${API}/api/import-builder/${jobId}/download?format=bibtex`);
+  setImportDownloadLink(downloadReviewBtn, `${API}/api/import-builder/${jobId}/download?format=review`);
+}
+
+function setImportDownloadLink(element, href) {
+  element.href = href;
+  element.style.opacity = "1";
+  element.style.pointerEvents = "auto";
+  element.setAttribute("aria-disabled", "false");
+}
+
+async function loadImportBuilderResults(jobId) {
+  const response = await fetch(`${API}/api/import-builder/${jobId}/results`);
+  if (!response.ok) {
+    showError(`Failed to load import-builder results: ${await response.text()}`);
+    importBuilderPreviewWrap.hidden = true;
+    return;
+  }
+  const payload = await response.json();
+  renderImportBuilderPreview(payload.rows || [], payload.selected_row_numbers || []);
+}
+
+function renderImportBuilderPreview(rows, selectedRowNumbers) {
+  if (!rows.length) {
+    importBuilderPreviewWrap.hidden = true;
+    importBuilderPreviewBody.innerHTML = "";
+    return;
+  }
+
+  const selected = new Set((selectedRowNumbers || []).map((value) => Number(value)));
+  importBuilderPreviewBody.innerHTML = rows
+    .map((row) => {
+      const rowNumber = Number(row.row_number || 0);
+      const eligible = row.export_eligible === true;
+      const checked = selected.has(rowNumber) ? "checked" : "";
+      const disabled = eligible ? "" : "disabled";
+      const hkustLabel = row.hkust_author_flag ? "Yes" : "No";
+      return `
+        <tr>
+          <td><input class="importRowInclude" type="checkbox" data-row-number="${rowNumber}" ${checked} ${disabled} /></td>
+          <td>${escapeHtml(row.resolved_title || row.input_title || "")}</td>
+          <td>${escapeHtml(row.resolved_doi || row.input_doi || "")}</td>
+          <td>${escapeHtml(row.status || "")}</td>
+          <td>${escapeHtml(hkustLabel)}</td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  importBuilderPreviewWrap.hidden = false;
+  document.querySelectorAll(".importRowInclude").forEach((checkbox) => {
+    checkbox.addEventListener("change", async () => {
+      if (!currentImportBuilderJobId) return;
+      await persistImportBuilderSelection(currentImportBuilderJobId);
+    });
+  });
+}
+
+function selectedImportBuilderRows() {
+  return Array.from(document.querySelectorAll(".importRowInclude:checked"))
+    .map((checkbox) => Number(checkbox.dataset.rowNumber || "0"))
+    .filter((value) => Number.isInteger(value) && value > 0);
+}
+
+async function persistImportBuilderSelection(jobId) {
+  const rowNumbers = selectedImportBuilderRows();
+  const response = await fetch(`${API}/api/import-builder/${jobId}/selection`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ row_numbers: rowNumbers }),
+  });
+  if (!response.ok) {
+    showError(`Failed to save import selection: ${await response.text()}`);
+    return false;
+  }
+  return true;
+}
+
+async function handleImportDownload(event, format) {
+  event.preventDefault();
+  if (event.currentTarget.getAttribute("aria-disabled") === "true") {
+    return;
+  }
+  if (!currentImportBuilderJobId) {
+    showError("No completed import-builder job found.");
+    return;
+  }
+
+  const saved = await persistImportBuilderSelection(currentImportBuilderJobId);
+  if (!saved) {
+    return;
+  }
+  window.location.href = `${API}/api/import-builder/${currentImportBuilderJobId}/download?format=${format}`;
 }
 
 function setLink(element, url) {

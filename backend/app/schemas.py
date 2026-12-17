@@ -53,3 +53,31 @@ class CacheSourceStats(BaseModel):
     crossref: CacheStats = CacheStats()
     scopus: CacheStats = CacheStats()
     wos: CacheStats = CacheStats()
+
+
+class ImportBuilderUploadResponse(BaseModel):
+    job_id: str
+    status: Literal["queued", "running", "completed", "failed"]
+    total_records: int | None = None
+
+
+class ImportBuilderJobStatusResponse(BaseModel):
+    job_id: str
+    status: Literal["queued", "running", "completed", "failed"]
+    progress: float
+    processed_records: int
+    total_records: int
+    message: str
+    error: str | None = None
+    enriched_count: int = 0
+    low_confidence_count: int = 0
+    not_found_count: int = 0
+
+
+class ImportBuilderSelectionRequest(BaseModel):
+    row_numbers: list[int] = Field(default_factory=list)
+
+
+class ImportBuilderSelectionResponse(BaseModel):
+    job_id: str
+    selected_count: int

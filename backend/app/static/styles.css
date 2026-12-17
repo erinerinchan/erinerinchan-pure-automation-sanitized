@@ -352,6 +352,39 @@ body.modalOpen {
   font-size: 0.97rem;
 }
 
+.importBuilder {
+  margin-top: 16px;
+}
+
+.importBuilderControls {
+  align-items: center;
+}
+
+.importBuilderControls input[type="file"] {
+  flex: 1;
+  min-width: 240px;
+  color: var(--ink);
+}
+
+.importBuilderControls button.primary {
+  width: auto;
+  margin-top: 0;
+  min-width: 180px;
+}
+
+.importBuilderDownloads {
+  margin-top: 8px;
+}
+
+.importBuilderPreview {
+  margin-top: 12px;
+}
+
+.importPreviewTable th[scope="col"] {
+  text-align: left;
+  color: #d5e0f3;
+}
+
 @media (max-width: 1000px) {
   .grid {
     grid-template-columns: 1fr;
@@ -393,6 +426,10 @@ body.modalOpen {
   button.primary {
     width: 100%;
     text-align: center;
+  }
+
+  .importBuilderControls button.primary {
+    width: 100%;
   }
 
   .queryTypeRow label {

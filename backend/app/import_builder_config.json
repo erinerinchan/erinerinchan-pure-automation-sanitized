@@ -1,0 +1,63 @@
+{
+  "column_aliases": {
+    "doi": [
+      "doi",
+      "digital object identifier",
+      "doi url",
+      "doi link",
+      "document doi"
+    ],
+    "title": [
+      "title",
+      "publication title",
+      "article title",
+      "paper title"
+    ],
+    "year": [
+      "year",
+      "publication year",
+      "pub year",
+      "published year"
+    ],
+    "authors": [
+      "authors",
+      "author",
+      "author list",
+      "author names"
+    ],
+    "source": [
+      "source",
+      "journal",
+      "journal title",
+      "venue",
+      "publication source"
+    ]
+  },
+  "hkust_affiliation_variants": [
+    "hong kong university of science and technology",
+    "hkust",
+    "hk ust",
+    "hong kong univ sci & technol",
+    "hong kong univ. sci. technol.",
+    "hong kong univ of sci & technol",
+    "hong kong univ science technol"
+  ],
+  "confidence": {
+    "minimum_score": 85,
+    "minimum_margin": 4,
+    "title_enrichment_threshold": 85,
+    "weights": {
+      "title_similarity": 0.75,
+      "year_agreement": 0.15,
+      "first_author_agreement": 0.1
+    }
+  },
+  "rate_limit": {
+    "requests_per_second": 2.0
+  },
+  "retry": {
+    "attempts": 3,
+    "base_delay_seconds": 1.0,
+    "max_delay_seconds": 8.0
+  }
+}

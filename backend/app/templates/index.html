@@ -63,6 +63,39 @@
         </div>
       </section>
 
+      <section class="card importBuilder">
+        <h2>Gap-to-Import Builder</h2>
+        <p class="muted">Upload the PURE vs WoS gap file and generate RIS, BibTeX, and a review workbook.</p>
+        <div class="row importBuilderControls">
+          <input id="importBuilderFile" type="file" accept=".csv,.xlsx" />
+          <button id="importBuilderStartBtn" class="primary" type="button">Build import files</button>
+        </div>
+        <p id="importBuilderStatus" class="muted">No import-builder job started.</p>
+        <div id="importBuilderPreviewWrap" class="importBuilderPreview" hidden>
+          <h3>Results preview</h3>
+          <p class="muted">Select rows to include in RIS/BibTeX export (only enriched rows are exportable).</p>
+          <div class="metaTableWrap">
+            <table class="metaTable importPreviewTable">
+              <thead>
+                <tr>
+                  <th scope="col">Include</th>
+                  <th scope="col">Title</th>
+                  <th scope="col">DOI</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">HKUST Authors</th>
+                </tr>
+              </thead>
+              <tbody id="importBuilderPreviewBody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="row importBuilderDownloads">
+          <a id="downloadRisBtn" class="btn secondary" href="#" aria-disabled="true">Download RIS</a>
+          <a id="downloadBibtexBtn" class="btn secondary" href="#" aria-disabled="true">Download BibTeX</a>
+          <a id="downloadReviewBtn" class="btn secondary" href="#" aria-disabled="true">Download Review XLSX</a>
+        </div>
+      </section>
+
     </main>
 
     <div id="metaModal" class="metaModal" hidden>

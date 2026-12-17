@@ -10,6 +10,7 @@ It includes:
 - A browser UI served by FastAPI (no Node required for the lookup UI)
 - Metadata aggregation from OpenAlex and Scopus (`pure_metadata.py`)
 - Optional Web of Science support when API key is available
+- Gap-to-Import Builder for converting PURE-vs-WoS gap exports into PURE bulk-import files
 
 Live production URL:
 
@@ -77,6 +78,26 @@ Primary lookup endpoints:
   - Returns service health (`{"ok": true}`).
 
 Additional batch endpoints remain available in the backend (uploads/jobs/results/excel) for broader validation workflows.
+
+Gap-to-Import Builder endpoints:
+
+- `POST /api/import-builder/upload`
+  - Multipart upload (`file`) with `.csv` or `.xlsx`.
+  - Starts a background enrichment job and returns a job ID.
+
+- `GET /api/import-builder/{job_id}`
+  - Returns background-job status and counters (`enriched`, `low_confidence`, `not_found`).
+
+- `GET /api/import-builder/{job_id}/download?format=ris|bibtex|review`
+  - `ris` and `bibtex` include only confidently enriched rows.
+  - `review` returns an `.xlsx` for low-confidence/not-found rows with confidence score and reason.
+- `GET /api/import-builder/{job_id}/results`
+  - Returns row-level preview data for UI selection before export.
+- `POST /api/import-builder/{job_id}/selection`
+  - Saves selected enriched row numbers to include in RIS/BibTeX export.
+
+Column alias detection and HKUST affiliation variants are configurable in [import_builder_config.json](./backend/app/import_builder_config.json).
+Title-based confidence uses a weighted score (title similarity + year agreement + first-author agreement) and routes records below `confidence.title_enrichment_threshold` to review.
 
 ## 6. Known Behavior (Scopus ID Retrieval)
 
