@@ -115,7 +115,14 @@ This fallback exists because some Scopus keys are not authorized for `COMPLETE` 
 
 When authorized for at least one view, the app extracts Scopus identifiers from available fields (`scopus_doc_id`, `eid`, and link-derived fallback patterns).
 
-## 7. Live URL
+## 7. Extraction Behavior for Metadata Accuracy
+
+- PDF page counting is enabled by default (`PURE_ENABLE_PDF_PAGE_COUNT=1` by default) and counts physical PDF pages, including cover or blank pages.
+- Keyword extraction prioritizes full-text keyword blocks (`Keywords`, `Key words`, `Index terms`) and preserves the exact in-document order.
+- Corresponding author extraction combines source metadata and full-text cues (`Corresponding author`, `Correspondence to`) and captures email when present.
+- RGC detection combines metadata funding fields with full-text funding/acknowledgment cues and recognizes common RGC/GRF/ECS/CRF patterns.
+
+## 8. Live URL
 
 - https://pure-validation-api.onrender.com
 

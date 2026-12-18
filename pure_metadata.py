@@ -68,14 +68,29 @@ RGC_PATTERNS = [
     r"\becs\b.*grant",
     r"collaborative\s+research\s+fund",
     r"\bcrf\b.*grant",
+    r"\brgc\b[^.\n]{0,80}\b(?:grant|project|award)\b",
+    r"\b(?:grf|ecs|crf)\s*(?:\(|grant|project|no\.?|number|:|#)?\s*[a-z]{0,3}\d{2,4}[\/-]\d{2,4}",
 ]
+RGC_NEGATION_PATTERNS = [
+    r"\bno\s+(?:specific\s+)?funding\b",
+    r"\bno\s+external\s+funding\b",
+    r"\bnot\s+funded\b",
+    r"\bwithout\s+funding\b",
+]
+FUNDING_SECTION_PATTERNS = [
+    r"\b(?:funding|funding\s+statement|acknowledg(?:e)?ments?)\b",
+]
+KEYWORD_LABEL_PATTERN = re.compile(
+    r"^\s*(?:keywords?|key\s*words?|index\s*terms?)\s*[:\-—]?\s*(.*)$",
+    re.IGNORECASE,
+)
 
 SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "PureMetadataHelper/1.0 (mailto:research@ust.hk)"})
 
 # Performance tuning (override via env vars if needed)
 REQUEST_PAUSE_SECONDS = float(os.environ.get("PURE_REQUEST_PAUSE_SECONDS", "0"))
-ENABLE_PDF_PAGE_COUNT = os.environ.get("PURE_ENABLE_PDF_PAGE_COUNT", "0").strip().lower() in ("1", "true", "yes", "on")
+ENABLE_PDF_PAGE_COUNT = os.environ.get("PURE_ENABLE_PDF_PAGE_COUNT", "1").strip().lower() in ("1", "true", "yes", "on")
 
 WOS_SMART_SEARCH_URL = "https://www.webofscience.com/wos/woscc/smart-search"
 SCOPUS_PUBLIC_LINK_PATTERN = re.compile(r"scopus\.com/pages/publications/(\d+)", re.IGNORECASE)
@@ -223,6 +238,241 @@ def _fuzzy_ratio(a, b):
     return int(100 * len(sa & sb) / len(sa | sb))
 
 
+def _build_pdf_candidate_urls(doi=None, oa_url=None):
+    """Build candidate URLs for retrieving a publisher PDF."""
+    candidate_urls = []
+    if oa_url:
+        candidate_urls.append(oa_url)
+
+    if doi:
+        try:
+            resp = SESSION.get(
+                f"https://api.unpaywall.org/v2/{quote(doi, safe='')}",
+                params={"email": "research@ust.hk"},
+                timeout=15,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                best_loc = data.get("best_oa_location") or {}
+                pdf_url = best_loc.get("url_for_pdf") or best_loc.get("url")
+                if pdf_url and pdf_url not in candidate_urls:
+                    candidate_urls.append(pdf_url)
+        except Exception:
+            pass
+
+    if doi:
+        candidate_urls.append(f"https://doi.org/{doi}")
+
+    return candidate_urls
+
+
+def _download_pdf_bytes(url):
+    """Download a candidate PDF URL and return bytes when it looks like a PDF."""
+    try:
+        resp = SESSION.get(
+            url,
+            headers={"Accept": "application/pdf"},
+            timeout=30,
+            allow_redirects=True,
+            stream=True,
+        )
+    except Exception:
+        return None
+
+    if resp.status_code != 200:
+        return None
+
+    content = resp.content or b""
+    content_type = (resp.headers.get("Content-Type") or "").lower()
+    if "pdf" in content_type or content.startswith(b"%PDF"):
+        return content
+    return None
+
+
+def _count_pdf_pages_from_pdf_bytes(pdf_bytes):
+    """Count pages in PDF bytes, including blank and cover pages."""
+    if not HAS_PYPDF or not pdf_bytes:
+        return ""
+    import io
+
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        if getattr(reader, "is_encrypted", False):
+            try:
+                reader.decrypt("")
+            except Exception:
+                return ""
+        page_count = len(reader.pages)
+        if page_count > 0:
+            return str(page_count)
+    except Exception:
+        pass
+
+    try:
+        decoded = pdf_bytes.decode("latin-1", errors="ignore")
+        counts = [int(x) for x in re.findall(r"/Count\s+(\d+)", decoded)]
+        if counts:
+            return str(max(counts))
+    except Exception:
+        return ""
+
+    return ""
+
+
+def _extract_pdf_text_from_pdf_bytes(pdf_bytes):
+    """Extract text from all pages in a PDF."""
+    if not HAS_PYPDF or not pdf_bytes:
+        return ""
+    import io
+
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        if getattr(reader, "is_encrypted", False):
+            try:
+                reader.decrypt("")
+            except Exception:
+                return ""
+
+        pages = []
+        for page in reader.pages:
+            text = page.extract_text() or ""
+            if text.strip():
+                pages.append(text)
+        return "\n".join(pages).strip()
+    except Exception:
+        return ""
+
+
+def _extract_keywords_from_text(full_text, max_kw=15):
+    """Extract keywords in source order from full-text keyword lines."""
+    if not full_text:
+        return []
+
+    lines = full_text.splitlines()
+    candidate = ""
+    for idx, raw_line in enumerate(lines):
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = KEYWORD_LABEL_PATTERN.match(line)
+        if not match:
+            continue
+
+        remainder = (match.group(1) or "").strip()
+        collected = [remainder] if remainder else []
+        next_idx = idx + 1
+        while next_idx < len(lines):
+            nxt = lines[next_idx].strip()
+            if not nxt:
+                break
+            if KEYWORD_LABEL_PATTERN.match(nxt):
+                break
+            if re.match(r"^\s*\d+(?:\.\d+)*\.?\s+[A-Z]", nxt):
+                break
+            if re.match(r"^\s*(?:acknowledg(?:e)?ments?|funding|introduction|background|methods?|results?|discussion|references|corresponding\s+author)\b", nxt, re.IGNORECASE):
+                break
+            if re.match(r"^\s*[A-Z][A-Za-z\s]{2,30}:\s*", nxt):
+                break
+            collected.append(nxt)
+            if len(" ".join(collected)) > 500:
+                break
+            next_idx += 1
+        candidate = " ".join(collected).strip()
+        if candidate:
+            break
+
+    if not candidate:
+        return []
+
+    parts = re.split(r"\s*(?:;|,|\||\u2022|\u00b7)\s*", candidate)
+    ordered = []
+    for part in parts:
+        cleaned = re.sub(r"^\W+|\W+$", "", part).strip()
+        if not cleaned:
+            continue
+        if ordered and cleaned.lower() == ordered[-1].lower():
+            continue
+        ordered.append(cleaned)
+        if len(ordered) >= max_kw:
+            break
+    return ordered
+
+
+def _extract_funding_context(full_text):
+    """Extract funding/acknowledgment snippets from full text."""
+    if not full_text:
+        return ""
+    lines = [ln.strip() for ln in full_text.splitlines()]
+    snippets = []
+    for idx, line in enumerate(lines):
+        if not line:
+            continue
+        if not any(re.search(pat, line, re.IGNORECASE) for pat in FUNDING_SECTION_PATTERNS):
+            continue
+        block = [line]
+        for j in range(idx + 1, min(len(lines), idx + 8)):
+            nxt = lines[j]
+            if not nxt:
+                break
+            if re.match(r"^\s*(?:references|bibliography|appendix)\b", nxt, re.IGNORECASE):
+                break
+            block.append(nxt)
+        snippets.append(" ".join(block))
+    return " ".join(snippets).strip()
+
+
+def _extract_corresponding_author_from_text(full_text):
+    """Extract corresponding author name/email cues from full text."""
+    if not full_text:
+        return {"name": "", "email": ""}
+
+    email_matches = re.findall(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", full_text)
+    email = email_matches[0] if email_matches else ""
+
+    pattern = re.compile(
+        r"(?:corresponding\s+author|correspondence\s+to)\s*[:\-]?\s*([^\n;,.]{2,80})",
+        re.IGNORECASE,
+    )
+    match = pattern.search(full_text)
+    if match:
+        name = _clean(match.group(1))
+        return {"name": name, "email": email}
+
+    email_line_match = re.search(
+        r"(?:e-?mail|email)\s*[:\-]?\s*([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\s*\(([^)]+)\)",
+        full_text,
+        re.IGNORECASE,
+    )
+    if email_line_match:
+        return {"name": _clean(email_line_match.group(2)), "email": email_line_match.group(1)}
+
+    return {"name": "", "email": email}
+
+
+def _apply_corresponding_author_hint(authors, corr_hint):
+    """Mark the corresponding author in merged authors using full-text hint."""
+    if not authors:
+        return authors
+
+    hint_name = (corr_hint.get("name", "") if isinstance(corr_hint, dict) else "").strip()
+    if not hint_name:
+        return authors
+
+    best_idx = -1
+    best_score = 0
+    for idx, author in enumerate(authors):
+        score = _fuzzy_ratio(hint_name, author.get("name", ""))
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+
+    if best_idx >= 0 and best_score >= 70:
+        authors[best_idx]["corresponding"] = True
+        if corr_hint.get("email"):
+            authors[best_idx]["corresponding_email"] = corr_hint["email"]
+    return authors
+
+
 def _is_hkust(affiliation_str):
     """Check whether an affiliation string looks like HKUST."""
     if not affiliation_str:
@@ -264,9 +514,12 @@ def _detect_rgc(text):
     if not text:
         return None  # unknown
     low = text.lower()
+    has_negative = any(re.search(pat, low) for pat in RGC_NEGATION_PATTERNS)
     for pat in RGC_PATTERNS:
         if re.search(pat, low):
             return True
+    if has_negative:
+        return False
     return False
 
 
@@ -709,18 +962,17 @@ def _pick_longest_str(sources, key):
 
 
 def _merge_keywords(sources, max_kw=15):
-    """Combine and deduplicate keywords from all sources."""
+    """Combine and deduplicate source-provided keywords (order-preserving)."""
     seen_lower = set()
     merged = []
     for s in sources:
         if not s:
             continue
-        for kw_key in ("keywords", "concepts", "topics"):
-            for kw in s.get(kw_key, []):
-                kw = kw.strip()
-                if kw and kw.lower() not in seen_lower:
-                    seen_lower.add(kw.lower())
-                    merged.append(kw)
+        for kw in s.get("keywords", []):
+            kw = kw.strip()
+            if kw and kw.lower() not in seen_lower:
+                seen_lower.add(kw.lower())
+                merged.append(kw)
     return merged[:max_kw]
 
 
@@ -783,55 +1035,27 @@ def _count_pdf_pages(doi=None, oa_url=None):
       3. DOI content negotiation requesting application/pdf
     Returns page count as a string, or '' if unavailable.
     """
-    if not HAS_PYPDF:
-        return ""
-
-    candidate_urls = []
-
-    # 1. OA URL from OpenAlex
-    if oa_url:
-        candidate_urls.append(oa_url)
-
-    # 2. Unpaywall API (free, returns best OA PDF link)
-    if doi:
-        try:
-            resp = SESSION.get(
-                f"https://api.unpaywall.org/v2/{quote(doi, safe='')}",
-                params={"email": "research@ust.hk"}, timeout=15,
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                best_loc = data.get("best_oa_location") or {}
-                pdf_url = best_loc.get("url_for_pdf") or best_loc.get("url")
-                if pdf_url and pdf_url not in candidate_urls:
-                    candidate_urls.append(pdf_url)
-        except Exception:
-            pass
-
-    # 3. DOI content negotiation for PDF
-    if doi:
-        candidate_urls.append(f"https://doi.org/{doi}")
-
-    import io
-    for url in candidate_urls:
-        try:
-            resp = SESSION.get(
-                url,
-                headers={"Accept": "application/pdf"},
-                timeout=30,
-                allow_redirects=True,
-                stream=True,
-            )
-            content_type = resp.headers.get("Content-Type", "")
-            if resp.status_code == 200 and "pdf" in content_type.lower():
-                reader = PdfReader(io.BytesIO(resp.content))
-                page_count = len(reader.pages)
-                if page_count > 0:
-                    print(f"  PDF page count from {url[:80]}: {page_count}")
-                    return str(page_count)
-        except Exception:
+    for url in _build_pdf_candidate_urls(doi=doi, oa_url=oa_url):
+        pdf_bytes = _download_pdf_bytes(url)
+        if not pdf_bytes:
             continue
+        page_count = _count_pdf_pages_from_pdf_bytes(pdf_bytes)
+        if page_count:
+            print(f"  PDF page count from {url[:80]}: {page_count}")
+            return page_count
 
+    return ""
+
+
+def _extract_pdf_text(doi=None, oa_url=None):
+    """Fetch PDF and extract text for downstream field extraction."""
+    for url in _build_pdf_candidate_urls(doi=doi, oa_url=oa_url):
+        pdf_bytes = _download_pdf_bytes(url)
+        if not pdf_bytes:
+            continue
+        text = _extract_pdf_text_from_pdf_bytes(pdf_bytes)
+        if text:
+            return text
     return ""
 
 
@@ -884,11 +1108,19 @@ def _fetch_crossref_dates(doi):
     return online, print_d, license_str
 
 
-def _determine_rgc(sources):
-    """Aggregate RGC determination."""
+def _determine_rgc(sources, funding_text_hint=""):
+    """Aggregate RGC determination from metadata and full-text funding cues."""
+    full_text_rgc = _detect_rgc(funding_text_hint) if funding_text_hint else None
+    if full_text_rgc is True:
+        return True
+
     for s in sources:
         if s and s.get("rgc_funded") is True:
             return True
+
+    if full_text_rgc is False:
+        return False
+
     # Check if any source has explicit False (funding info present but no RGC)
     has_funding_info = any(s and s.get("funding_text") for s in sources)
     if has_funding_info:
@@ -958,6 +1190,7 @@ def build_pure_metadata(doi, title, oa_result, scopus_result):
 
     num_pages = ""
     oa_url = oa_result.get("oa_url") if oa_result else None
+    full_text = _extract_pdf_text(doi=merged_doi, oa_url=oa_url)
     if ENABLE_PDF_PAGE_COUNT:
         num_pages = _count_pdf_pages(doi=merged_doi, oa_url=oa_url)
     if not num_pages and pages and "-" in str(pages):
@@ -970,7 +1203,11 @@ def build_pure_metadata(doi, title, oa_result, scopus_result):
     pub_type = _pick(sources, "type")
     is_journal = "article" in pub_type.lower() if pub_type else True
     lang = _pick(sources, "language", "en")
-    keywords = _merge_keywords(sources)
+    keywords = _extract_keywords_from_text(full_text) or _merge_keywords(sources)
+    authors = _apply_corresponding_author_hint(_merge_authors(sources), _extract_corresponding_author_from_text(full_text))
+    corr_author = next((a for a in authors if a.get("corresponding")), {})
+    funding_context = _extract_funding_context(full_text)
+    rgc = _determine_rgc(sources, funding_text_hint=funding_context)
     online_date = _pick(sources, "online_date")
     print_date = _pick(sources, "pub_date")
 
@@ -986,6 +1223,9 @@ def build_pure_metadata(doi, title, oa_result, scopus_result):
         "peer_reviewed": is_journal,
         "language": lang,
         "keywords": keywords,
+        "corresponding_author": corr_author.get("name", ""),
+        "corresponding_author_contact": corr_author.get("corresponding_email", ""),
+        "rgc_funded": rgc,
         "online_date": online_date,
         "print_date": print_date,
     }
@@ -1036,8 +1276,6 @@ def generate_report(doi, title, oa_result, scopus_result):
 
     merged_doi = doi or _pick(sources, "doi")
     authors = _merge_authors(sources)
-    keywords = _merge_keywords(sources)
-    rgc = _determine_rgc(sources)
     pub_type = _pick(sources, "type")
 
     # OA info
@@ -1046,6 +1284,13 @@ def generate_report(doi, title, oa_result, scopus_result):
     if oa_result:
         oa_status = oa_result.get("oa_status", "closed") or "closed"
         oa_url = oa_result.get("oa_url")
+
+    full_text = _extract_pdf_text(doi=merged_doi, oa_url=oa_url)
+    corr_hint = _extract_corresponding_author_from_text(full_text)
+    authors = _apply_corresponding_author_hint(authors, corr_hint)
+    keywords = _extract_keywords_from_text(full_text) or _merge_keywords(sources)
+    funding_context = _extract_funding_context(full_text)
+    rgc = _determine_rgc(sources, funding_text_hint=funding_context)
 
     is_open = oa_status.lower() in ("gold", "green", "bronze", "hybrid", "diamond")
 
@@ -1113,6 +1358,8 @@ def generate_report(doi, title, oa_result, scopus_result):
 
     # Funding text
     fund_texts = [s.get("funding_text", "") for s in sources if s and s.get("funding_text")]
+    if funding_context:
+        fund_texts.append(funding_context)
     longest_fund = max(fund_texts, key=len) if fund_texts else ""
 
     # ----- Build report -----
@@ -1198,6 +1445,7 @@ def generate_report(doi, title, oa_result, scopus_result):
             else:
                 aff_str = "[External]"
         corr = "Yes" if au.get("corresponding") else "No"
+        corr_email = au.get("corresponding_email", "")
         lines.append(f"  {i}. {name}")
         lines.append(f"     → Type: {person_type}")
         lines.append(f"     → Affiliation: {aff_str}")
@@ -1208,6 +1456,8 @@ def generate_report(doi, title, oa_result, scopus_result):
         if is_hkust and department:
             lines.append(f"     → HKUST Department: {department}")
         lines.append(f"     → Corresponding author: {corr}")
+        if corr_email:
+            lines.append(f"     → Corresponding contact: {corr_email}")
     if not authors:
         lines.append("  [No author data retrieved — enter manually]")
     lines.append(f"  Total authors: {len(authors)}")
